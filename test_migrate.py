@@ -22,7 +22,7 @@ def write_json(path, data):
     return path
 
 
-def manifest(tmp_path, *, data_doi=DOI, source_url="http://digitalassets.lib.berkeley.edu/source"):
+def manifest(tmp_path, *, terms=True, data_doi=DOI, source_url="http://digitalassets.lib.berkeley.edu/source"):
     metadata = write_json(tmp_path / "records.json", {LDC: {
         "ldc_id": LDC,
         "digital_assets_link": source_url,
@@ -34,7 +34,7 @@ def manifest(tmp_path, *, data_doi=DOI, source_url="http://digitalassets.lib.ber
         },
     }})
     overrides = write_json(tmp_path / "overrides.json", {
-        LDC: {"restrictFiles": True, "termsOfUse": "Example terms",
+        LDC: {"restrictFiles": True, **({"termsOfUse": "Example terms"} if terms else {}),
                     "metadataBlocks": {"citation": {"fields": [
                         migrate.field("title", "Reviewed title"),
                     ]}}},
@@ -353,3 +353,18 @@ def test_prior_metadata_checkpoint_can_resume_with_ldc_selection(batch, tmp_path
     args.report = tmp_path / "load.json"
     assert migrate.run_batch(args) == 0
     assert server.uploads == 1
+
+def test_create_draft_with_terms_pending_review(batch, tmp_path):
+    args = batch(Staging())
+    directory = tmp_path / "optional-terms"
+    directory.mkdir()
+    args.manifest = manifest(directory, terms=False)
+    [dataset] = migrate.read_json(args.manifest)["datasets"]
+    assert dataset["draft_blockers"] == []
+    assert "termsOfUse" not in dataset["payload"]["datasetVersion"]
+    assert "license" not in dataset["payload"]["datasetVersion"]
+    assert migrate.run_batch(args) == 0
+    [result] = migrate.read_json(args.report)["datasets"]
+    assert result["draft_id"] == 42
+    assert result["terms_pending_review"] is True
+    assert result["actual_license"] is None

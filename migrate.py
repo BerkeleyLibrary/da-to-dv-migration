@@ -203,8 +203,6 @@ def prepare(args: argparse.Namespace) -> int:
         if record.get("ldc_id") != ldc_id:
             draft_blockers.append("LDC catalog number differs from the metadata JSON key")
         restricted = override.get("restrictFiles")
-        if not override.get("license") and not override.get("termsOfUse"):
-            draft_blockers.append("Supply the reviewed license or custom terms of use")
         payload = dataset_json(record, override)
         if not citation:
             names = {item["typeName"] for item in payload["datasetVersion"]["metadataBlocks"]
@@ -405,7 +403,7 @@ def draft_checkpoint(database: sqlite3.Connection, key: tuple[str, str, str],
 
 
 def create_draft(api: Dataverse, dataset: Json, args: argparse.Namespace,
-                 database: sqlite3.Connection, key: tuple[str, str, str]) -> int:
+                 database: sqlite3.Connection, key: tuple[str, str, str]) -> Json:
     """Create or recover an unpublished draft using only the import account."""
     saved = draft_checkpoint(database, key, dataset)
     draft_id = saved[0] if saved else None
@@ -437,8 +435,9 @@ def create_draft(api: Dataverse, dataset: Json, args: argparse.Namespace,
         with database:
             database.execute("UPDATE drafts SET id=? WHERE origin=? AND collection=? AND doi=?",
                              (draft_id, *key))
-    checked_draft(api, dataset, draft_id)
-    return draft_id
+    version = checked_draft(api, dataset, draft_id)
+    return {"draft_id": draft_id, "actual_license": version.get("license"),
+            "actual_terms_of_use": version.get("termsOfUse")}
 
 
 def load_files(api: Dataverse, dataset: Json, args: argparse.Namespace,
@@ -589,10 +588,15 @@ def run_batch(args: argparse.Namespace) -> int:
             for dataset in datasets:
                 key = (origin, args.collection, dataset["doi"])
                 # Older manifests combined blockers; keep those records blocked until regenerated.
-                draft_blockers = dataset.get("draft_blockers", dataset.get("blockers", []))
+                draft_blockers = [
+                    issue for issue in dataset.get("draft_blockers", dataset.get("blockers", []))
+                    if issue != "Supply the reviewed license or custom terms of use"
+                ]
+                version = dataset["payload"]["datasetVersion"]
                 file_blockers = dataset.get("file_blockers", [])
                 result = {"ldc_id": dataset["ldc_id"], "doi": dataset["doi"],
                           "draft_blockers": draft_blockers, "file_blockers": file_blockers,
+                          "terms_pending_review": not (version.get("license") or version.get("termsOfUse")),
                           "source_path": dataset.get("source_path"),
                           "manual_transfer": dataset.get("manual_transfer", False)}
                 report.append(result)
@@ -600,7 +604,7 @@ def run_batch(args: argparse.Namespace) -> int:
                     continue
                 try:
                     if creating:
-                        result["draft_id"] = create_draft(api, dataset, args, database, key)
+                        result.update(create_draft(api, dataset, args, database, key))
                         continue
                     saved = draft_checkpoint(database, key, dataset)
                     if saved is None or saved[0] is None:

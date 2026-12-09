@@ -26,8 +26,9 @@ is mounted elsewhere. URLs that identify individual files are flagged
 for manual transfer with the relative source path.
 
 Supply reviewed record overrides in a separate JSON. Each loadable record
-requires a boolean `restrictFiles` and either a Dataverse license name or
-`termsOfUse`. `restrictFiles` applies to every file in that dataset. Supply
+requires a boolean `restrictFiles` before file loading. That setting applies to
+every file in the dataset. A Dataverse license or `termsOfUse` is optional at
+draft creation. Supply
 `termsOfAccess` and `fileAccessRequest` as appropriate. Use `metadataBlocks` to
 add or replace fields in native Dataverse JSON. Include required collection
 fields such as subject and dataset contact when the snapshot lacks them.
@@ -88,7 +89,9 @@ uv run --locked python migrate.py create-drafts \
 ```
 
 Repeat `--ldc` to select multiple records. The report provides draft IDs
-for manual review, including drafts whose files need manual handling. The
+for manual review, including drafts whose files need manual handling. When
+the manifest supplies neither a license nor terms of use, the report marks
+terms as pending review and shows any license or terms Dataverse reports. The
 state database binds each draft to its DOI and input metadata.
 
 If an import response is lost, verify the draft in Dataverse before using
