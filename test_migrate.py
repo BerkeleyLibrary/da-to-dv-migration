@@ -12,7 +12,7 @@ import pytest
 
 import migrate
 
-PORTFOLIO = "123456789012345678"
+LDC = "LDC1"
 DOI = "10.1234/example"
 ORIGIN = "https://dataverse.example.invalid"
 
@@ -23,8 +23,8 @@ def write_json(path, data):
 
 
 def manifest(tmp_path, *, data_doi=DOI, source_url="http://digitalassets.lib.berkeley.edu/source"):
-    metadata = write_json(tmp_path / "records.json", {"LDC1": {
-        "ldc_id": "LDC1", "portfolio_id": int(PORTFOLIO), "mmsid": 987,
+    metadata = write_json(tmp_path / "records.json", {LDC: {
+        "ldc_id": LDC,
         "digital_assets_link": source_url,
         "scraped_metadata": {"doi": f"https://doi.org/{DOI.upper()}"},
         "doi_metadata": {
@@ -34,7 +34,7 @@ def manifest(tmp_path, *, data_doi=DOI, source_url="http://digitalassets.lib.ber
         },
     }})
     overrides = write_json(tmp_path / "overrides.json", {
-        PORTFOLIO: {"restrictFiles": True, "termsOfUse": "Example terms",
+        LDC: {"restrictFiles": True, "termsOfUse": "Example terms",
                     "metadataBlocks": {"citation": {"fields": [
                         migrate.field("title", "Reviewed title"),
                     ]}}},
@@ -52,11 +52,11 @@ def source(tmp_path):
     return directory
 
 
-def test_prepare_preserves_portfolio_and_applies_override(tmp_path):
+def test_prepare_preserves_ldc_catalog_number_and_applies_override(tmp_path):
     source(tmp_path)
     [item] = migrate.read_json(manifest(tmp_path))["datasets"]
-    assert item["blockers"] == []
-    assert item["portfolio_id"] == PORTFOLIO
+    assert item["draft_blockers"] == item["file_blockers"] == []
+    assert item["ldc_id"] == LDC
     assert item["doi"] == DOI
     fields = item["payload"]["datasetVersion"]["metadataBlocks"]["citation"]["fields"]
     assert {field["typeName"]: field["value"] for field in fields}["title"] == "Reviewed title"
@@ -70,7 +70,7 @@ def test_prepare_blocks_unsafe_or_missing_sources(tmp_path, directory):
     source(tmp_path)
     (tmp_path / "linked").symlink_to(tmp_path / "source", target_is_directory=True)
     [item] = migrate.read_json(manifest(tmp_path, source_url=f"http://digitalassets.lib.berkeley.edu/{directory}"))["datasets"]
-    assert item["blockers"]
+    assert item["file_blockers"]
     assert item["files"] == []
 
 
@@ -84,7 +84,7 @@ def test_prepare_flags_file_urls_for_manual_transfer(tmp_path, path):
     assert item["source_path"] == path
     assert item["directory"] is None
     assert item["files"] == []
-    assert "DA URL points to a file; manual transfer required" in item["blockers"]
+    assert "DA URL points to a file; manual transfer required" in item["file_blockers"]
 
 
 def test_prepare_resolves_encoded_directory_url(tmp_path):
@@ -93,7 +93,7 @@ def test_prepare_resolves_encoded_directory_url(tmp_path):
     (directory / "source.txt").write_bytes(b"source")
     url = "http://digitalassets.lib.berkeley.edu/dotted%20directory.v1"
     [item] = migrate.read_json(manifest(tmp_path, source_url=url))["datasets"]
-    assert item["blockers"] == []
+    assert item["draft_blockers"] == item["file_blockers"] == []
     assert item["directory"] == directory.name
     assert item["manual_transfer"] is False
 
@@ -101,7 +101,7 @@ def test_prepare_resolves_encoded_directory_url(tmp_path):
 def test_prepare_blocks_doi_disagreement(tmp_path):
     source(tmp_path)
     [item] = migrate.read_json(manifest(tmp_path, data_doi="10.1234/different"))["datasets"]
-    assert "DataCite DOI differs from scraped DOI" in item["blockers"]
+    assert "DataCite DOI differs from scraped DOI" in item["draft_blockers"]
 
 
 def test_outer_zip_preserves_original_file(tmp_path):
@@ -181,8 +181,8 @@ def batch(tmp_path, monkeypatch):
     def build(server):
         monkeypatch.setattr(migrate.httpx, "Client",
                             lambda **kwargs: client(transport=httpx.MockTransport(server), **kwargs))
-        return Namespace(action="load", manifest=path, state=tmp_path / "state.sqlite",
-                         url=ORIGIN, collection="ldc", portfolio=[PORTFOLIO], max_upload_bytes=100,
+        return Namespace(action="create-drafts", manifest=path, state=tmp_path / "state.sqlite",
+                         url=ORIGIN, collection="ldc", ldc=[LDC], max_upload_bytes=100,
                          max_files=20, source_root=tmp_path, scratch=tmp_path, timeout=30,
                          retry_unconfirmed=False, recover_draft_id=None,
                          report=tmp_path / "first.json")
@@ -193,6 +193,9 @@ def batch(tmp_path, monkeypatch):
 def test_resume_after_lost_upload_response(batch, tmp_path):
     server = Staging(lose_response=True)
     args = batch(server)
+    assert migrate.run_batch(args) == 0
+    args.action = "load-files"
+    args.report = tmp_path / "upload.json"
     assert migrate.run_batch(args) == 1
     args.report = tmp_path / "resumed.json"
     assert migrate.run_batch(args) == 0
@@ -211,7 +214,7 @@ def test_draft_creation_recovery_requires_explicit_match(batch, tmp_path):
     args.report = tmp_path / "recovered.json"
     args.recover_draft_id = 42
     assert migrate.run_batch(args) == 0
-    assert server.uploads == 1
+    assert server.uploads == 0
 
 
 def test_untracked_doi_collision_is_reported(batch):
@@ -227,6 +230,9 @@ def test_oversize_handoff_and_reconciliation(batch, tmp_path):
     server = Staging()
     args = batch(server)
     args.max_upload_bytes = 1
+    assert migrate.run_batch(args) == 0
+    args.action = "load-files"
+    args.report = tmp_path / "load.json"
     assert migrate.run_batch(args) == 1
     assert server.uploads == 0
     [item] = migrate.read_json(args.report)["datasets"]
@@ -248,3 +254,102 @@ def test_oversize_handoff_and_reconciliation(batch, tmp_path):
     assert migrate.run_batch(args) == 1
     [item] = migrate.read_json(args.report)["datasets"]
     assert item["files"][0]["status"] == "conflict"
+
+def test_create_draft_with_manual_transfer_blocker(batch, tmp_path, monkeypatch):
+    server = Staging()
+    args = batch(server)
+    monkeypatch.delenv("DATAVERSE_TOKEN")
+    data = migrate.read_json(args.manifest)
+    [dataset] = data["datasets"]
+    dataset.update(directory=None, files=[], manual_transfer=True,
+                   file_blockers=["DA URL points to a file; manual transfer required"])
+    write_json(args.manifest, data)
+
+    assert migrate.run_batch(args) == 0
+    [item] = migrate.read_json(args.report)["datasets"]
+    assert item["draft_id"] == 42
+    assert item["file_blockers"]
+    assert server.uploads == 0
+
+    # A refreshed inventory can be used once the file plan is resolved.
+    dataset.update(directory="source", manual_transfer=False, file_blockers=[],
+                   files=list(migrate.source_entries(tmp_path, Path("source"))))
+    write_json(args.manifest, data)
+    monkeypatch.setenv("DATAVERSE_TOKEN", "fake-upload-token")
+    monkeypatch.delenv("DATAVERSE_IMPORT_TOKEN")
+    args.action = "load-files"
+    args.report = tmp_path / "load.json"
+    assert migrate.run_batch(args) == 0
+    assert server.uploads == 1
+
+    dataset["files"][0]["size"] += 1
+    write_json(args.manifest, data)
+    args.report = tmp_path / "changed.json"
+    assert migrate.run_batch(args) == 1
+    [item] = migrate.read_json(args.report)["datasets"]
+    assert "File inventory differs" in item["error"]
+    assert server.uploads == 1
+
+
+def test_load_preserves_existing_legacy_checkpoint(batch, tmp_path, monkeypatch):
+    server = Staging(draft=True)
+    args = batch(server)
+    data = migrate.read_json(args.manifest)
+    [dataset] = data["datasets"]
+    dataset["blockers"] = dataset.pop("draft_blockers") + dataset.pop("file_blockers")
+    dataset["portfolio_id"] = "123456789012345678"
+    data["version"] = 1
+    write_json(args.manifest, data)
+    with sqlite3.connect(args.state) as database:
+        database.execute("CREATE TABLE drafts (origin TEXT, collection TEXT, doi TEXT, "
+                         "id INTEGER, fingerprint TEXT, PRIMARY KEY (origin, collection, doi))")
+        legacy = hashlib.sha256(json.dumps(dataset, sort_keys=True).encode()).hexdigest()
+        database.execute("INSERT INTO drafts VALUES (?, ?, ?, ?, ?)", (ORIGIN, "ldc", DOI, 42, legacy))
+
+    monkeypatch.delenv("DATAVERSE_IMPORT_TOKEN")
+    args.action = "load-files"
+    assert migrate.run_batch(args) == 0
+    assert server.uploads == 1
+
+
+def test_load_requires_a_checkpointed_draft(batch, tmp_path):
+    server = Staging()
+    args = batch(server)
+    assert migrate.run_batch(args) == 0
+    with sqlite3.connect(args.state) as database:
+        database.execute("DELETE FROM drafts")
+    args.action = "load-files"
+    args.report = tmp_path / "no-draft.json"
+    assert migrate.run_batch(args) == 1
+    [item] = migrate.read_json(args.report)["datasets"]
+    assert "Create and checkpoint the draft" in item["error"]
+    assert server.uploads == 0
+
+
+def test_prior_metadata_checkpoint_can_resume_with_ldc_selection(batch, tmp_path):
+    server = Staging()
+    args = batch(server)
+    assert migrate.run_batch(args) == 0
+    data = migrate.read_json(args.manifest)
+    [dataset] = data["datasets"]
+    dataset["portfolio_id"] = "123456789012345678"
+    write_json(args.manifest, data)
+    old_metadata = migrate.fingerprint(
+        {key: dataset[key] for key in ("portfolio_id", "ldc_id", "doi", "payload")}
+    )
+    with sqlite3.connect(args.state) as database:
+        database.execute("UPDATE drafts SET metadata_fingerprint=?", (old_metadata,))
+
+    args.action = "reconcile"
+    args.report = tmp_path / "legacy-reconcile.json"
+    assert migrate.run_batch(args) == 1  # The draft has no attached files yet.
+    [result] = migrate.read_json(args.report)["datasets"]
+    assert result["ldc_id"] == LDC
+    assert result["files"][0]["status"] == "missing"
+
+    del dataset["portfolio_id"]
+    write_json(args.manifest, data)
+    args.action = "load-files"
+    args.report = tmp_path / "load.json"
+    assert migrate.run_batch(args) == 0
+    assert server.uploads == 1

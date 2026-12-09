@@ -187,34 +187,33 @@ def prepare(args: argparse.Namespace) -> int:
     records = read_json(args.metadata)
     overrides = read_json(args.overrides) if args.overrides else {}
     root = args.source_root.resolve()
-    identifiers = {key: doi(overrides.get(str(record["portfolio_id"]), {}).get(
+    identifiers = {key: doi(overrides.get(key, {}).get(
         "doi", record["scraped_metadata"]["doi"])) for key, record in records.items()}
     counts = Counter(identifiers.values())
-    portfolios = Counter(str(record["portfolio_id"]) for record in records.values())
     datasets = []
     for ldc_id, record in sorted(records.items()):
-        portfolio = str(record["portfolio_id"])
-        override = overrides.get(portfolio, {})
+        override = overrides.get(ldc_id, {})
         identifier = identifiers[ldc_id]
         citation = record["doi_metadata"] or {}
-        problems = []
+        draft_blockers = []
         if not re.fullmatch(r"10\.\d{4,}/[^\s]+", identifier) or counts[identifier] != 1:
-            problems.append("Missing, invalid or duplicate DOI")
+            draft_blockers.append("Missing, invalid or duplicate DOI")
         if citation and doi(citation.get("doi")) != identifier and "doi" not in override:
-            problems.append("DataCite DOI differs from scraped DOI")
-        if portfolios[portfolio] != 1:
-            problems.append("Duplicate Portfolio ID in metadata JSON")
+            draft_blockers.append("DataCite DOI differs from scraped DOI")
+        if record.get("ldc_id") != ldc_id:
+            draft_blockers.append("LDC catalog number differs from the metadata JSON key")
         restricted = override.get("restrictFiles")
-        if not isinstance(restricted, bool):
-            problems.append("Set restrictFiles to true or false after reviewing access terms")
         if not override.get("license") and not override.get("termsOfUse"):
-            problems.append("Supply the reviewed license or custom terms of use")
+            draft_blockers.append("Supply the reviewed license or custom terms of use")
         payload = dataset_json(record, override)
         if not citation:
             names = {item["typeName"] for item in payload["datasetVersion"]["metadataBlocks"]
                      ["citation"]["fields"] if item["value"]}
             if not {"title", "author", "dsDescription"} <= names:
-                problems.append("Supply title, author and description for missing DataCite metadata")
+                draft_blockers.append("Supply title, author and description for missing DataCite metadata")
+        file_blockers = []
+        if not isinstance(restricted, bool):
+            file_blockers.append("Set restrictFiles to true or false after reviewing access terms")
         files = []
         directory = None
         source_path = None
@@ -223,26 +222,27 @@ def prepare(args: argparse.Namespace) -> int:
             path, manual_transfer = da_source(root, record.get("digital_assets_link"))
             source_path = path.as_posix()
             if manual_transfer:
-                problems.append("DA URL points to a file; manual transfer required")
+                file_blockers.append("DA URL points to a file; manual transfer required")
             else:
                 directory = source_path
                 files = list(source_entries(root, path))
                 if not files:
-                    problems.append("Source directory contains no files")
+                    file_blockers.append("Source directory contains no files")
         except (MigrationError, UnicodeError, ValueError) as error:
-            problems.append(str(error) if isinstance(error, MigrationError)
+            file_blockers.append(str(error) if isinstance(error, MigrationError)
                             else "Invalid Digital Assets URL")
         except OSError as error:
-            problems.append(f"Unable to inventory source directory (errno {error.errno})")
-        datasets.append({"portfolio_id": portfolio, "ldc_id": ldc_id, "doi": identifier,
+            file_blockers.append(f"Unable to inventory source directory (errno {error.errno})")
+        datasets.append({"ldc_id": ldc_id, "doi": identifier,
                          "directory": directory, "source_path": source_path,
-                         "manual_transfer": manual_transfer, "files": files, "blockers": problems,
+                         "manual_transfer": manual_transfer, "files": files,
+                         "draft_blockers": draft_blockers, "file_blockers": file_blockers,
                          "restrict_files": restricted, "payload": payload,
                          "source_licenses": record["scraped_metadata"].get("licenses"),
                          "datacite_rights": citation.get("rightsList")})
-    write_json(args.manifest, {"version": 1, "datasets": datasets})
-    ready = sum(not dataset["blockers"] for dataset in datasets)
-    print(f"Prepared {len(datasets)} records, {ready} ready for load.")
+    write_json(args.manifest, {"version": 2, "datasets": datasets})
+    drafts = sum(not dataset["draft_blockers"] for dataset in datasets)
+    print(f"Prepared {len(datasets)} records, {drafts} ready for draft creation.")
     return 0
 
 
@@ -276,14 +276,14 @@ class Dataverse:
         result = self.call("GET", DATASET, missing=True, params={"persistentId": f"doi:{identifier}"})
         return result["data"] if result else None
 
-    def validate(self, payload: Json, headers: dict[str, str]) -> None:
+    def validate(self, payload: Json) -> None:
         """Validate draft metadata against the target collection's rules."""
         self.call("POST", f"/api/dataverses/{self.collection}/validateDatasetJson",
-                  headers=headers, json=payload)
+                  json=payload)
 
-    def import_draft(self, dataset: Json, headers: dict[str, str]) -> int:
+    def import_draft(self, dataset: Json) -> int:
         """Import the existing DOI as a draft."""
-        result = self.call("POST", f"/api/dataverses/{self.collection}/datasets/:import", headers=headers,
+        result = self.call("POST", f"/api/dataverses/{self.collection}/datasets/:import",
                            params={"pid": f"doi:{dataset['doi']}", "release": "no"},
                            json=dataset["payload"])
         return int(result["data"]["id"])
@@ -356,9 +356,95 @@ def checked_draft(api: Dataverse, dataset: Json, draft_id: int) -> Json:
     return current["latestVersion"]
 
 
-def load_dataset(api: Dataverse, dataset: Json, args: argparse.Namespace,
-                 database: sqlite3.Connection, key: tuple[str, str, str]) -> None:
-    """Create or resume a draft and checkpoint every matching registration."""
+def fingerprint(value: Any) -> str:
+    """Hash checkpoint data using the original database serialization."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def metadata_fingerprint(dataset: Json) -> str:
+    """Bind the draft to its input record and native metadata."""
+    return fingerprint({key: dataset[key] for key in ("ldc_id", "doi", "payload")})
+
+
+def file_fingerprint(dataset: Json) -> str:
+    """Bind uploads to the source directory, expected files and their access flag."""
+    return fingerprint({key: dataset[key] for key in ("directory", "files", "restrict_files")})
+
+
+def draft_checkpoint(database: sqlite3.Connection, key: tuple[str, str, str],
+                     dataset: Json) -> tuple[int | None, str | None] | None:
+    """Read the draft checkpoint and upgrade a matching legacy manifest in place."""
+    saved = database.execute(
+        "SELECT id, fingerprint, metadata_fingerprint, file_fingerprint FROM drafts "
+        "WHERE origin=? AND collection=? AND doi=?", key
+    ).fetchone()
+    if saved is None:
+        return None
+    draft_id, legacy, metadata, files = saved
+    if metadata is None:
+        original = {name: value for name, value in dataset.items()
+                    if name not in ("draft_blockers", "file_blockers")}
+        original.setdefault("blockers", dataset.get("draft_blockers", []) + dataset.get("file_blockers", []))
+        if legacy != fingerprint(original):
+            raise MigrationError("Use the original manifest to resume this legacy checkpoint")
+        metadata = metadata_fingerprint(dataset)
+        files = file_fingerprint(dataset) if draft_id is not None else None
+        with database:
+            database.execute("UPDATE drafts SET metadata_fingerprint=?, file_fingerprint=? "
+                             "WHERE origin=? AND collection=? AND doi=?", (metadata, files, *key))
+    current = metadata_fingerprint(dataset)
+    if metadata != current:
+        if "portfolio_id" not in dataset or metadata != fingerprint(
+            {name: dataset[name] for name in ("portfolio_id", "ldc_id", "doi", "payload")}
+        ):
+            raise MigrationError("Metadata differs from the checkpointed draft")
+        with database:
+            database.execute("UPDATE drafts SET metadata_fingerprint=? "
+                             "WHERE origin=? AND collection=? AND doi=?", (current, *key))
+    return draft_id, files
+
+
+def create_draft(api: Dataverse, dataset: Json, args: argparse.Namespace,
+                 database: sqlite3.Connection, key: tuple[str, str, str]) -> int:
+    """Create or recover an unpublished draft using only the import account."""
+    saved = draft_checkpoint(database, key, dataset)
+    draft_id = saved[0] if saved else None
+    if args.recover_draft_id is not None and (not saved or draft_id is not None):
+        raise MigrationError("Draft recovery requires an unconfirmed migration import")
+    if draft_id is None:
+        existing = api.call("GET", DATASET, missing=True,
+                            params={"persistentId": f"doi:{dataset['doi']}"})
+        if args.recover_draft_id is not None:
+            if existing is None or existing["data"]["id"] != args.recover_draft_id:
+                raise MigrationError("Recovery draft ID does not match the DOI")
+            contents = api.call("GET", f"/api/dataverses/{api.collection}/contents")
+            draft_id = args.recover_draft_id
+            if not any(item["type"] == "dataset" and item["id"] == draft_id
+                       for item in contents["data"]):
+                raise MigrationError("Recovery draft is outside the target collection")
+            checked_draft(api, dataset, draft_id)
+        else:
+            if existing is not None:
+                raise MigrationError("DOI already exists without a confirmed migration draft ID")
+            if saved and not args.retry_unconfirmed:
+                raise MigrationError("Prior draft import is unconfirmed; inspect server activity")
+            api.validate(dataset["payload"])
+            with database:
+                database.execute(
+                    "INSERT OR IGNORE INTO drafts (origin, collection, doi, metadata_fingerprint) "
+                    "VALUES (?, ?, ?, ?)", (*key, metadata_fingerprint(dataset)))
+            draft_id = api.import_draft(dataset)
+        with database:
+            database.execute("UPDATE drafts SET id=? WHERE origin=? AND collection=? AND doi=?",
+                             (draft_id, *key))
+    checked_draft(api, dataset, draft_id)
+    return draft_id
+
+
+def load_files(api: Dataverse, dataset: Json, args: argparse.Namespace,
+               database: sqlite3.Connection, key: tuple[str, str, str], draft_id: int,
+               saved_files: str | None) -> None:
+    """Attach and checkpoint files for an existing migration draft."""
     if len(dataset["files"]) > args.max_files:
         raise MigrationError("Dataset exceeds the configured file-count limit")
     expected = {entry["path"]: entry for entry in dataset["files"]}
@@ -370,45 +456,9 @@ def load_dataset(api: Dataverse, dataset: Json, args: argparse.Namespace,
     directory = relative_path(dataset["directory"])
     with source_directory(source, directory.parts):
         pass
-    saved = database.execute(
-        "SELECT id, fingerprint FROM drafts WHERE origin=? AND collection=? AND doi=?", key
-    ).fetchone()
-    fingerprint = hashlib.sha256(json.dumps(dataset, sort_keys=True).encode()).hexdigest()
-    draft_id = saved[0] if saved else None
-    if saved and fingerprint != saved[1]:
-        raise MigrationError("Manifest differs from the checkpointed transfer")
-    if args.recover_draft_id is not None and (not saved or draft_id is not None):
-        raise MigrationError("Draft recovery requires an unconfirmed migration import")
-    if draft_id is None:
-        # A reader can lack permission to see another draft. Use the importer for this lookup.
-        token = os.environ.get("DATAVERSE_IMPORT_TOKEN")
-        if not token:
-            raise MigrationError("DATAVERSE_IMPORT_TOKEN is required to create or recover a draft")
-        headers = {"X-Dataverse-key": token}
-        existing = api.call("GET", DATASET, missing=True, headers=headers,
-                            params={"persistentId": f"doi:{dataset['doi']}"})
-        if args.recover_draft_id is not None:
-            if existing is None or existing["data"]["id"] != args.recover_draft_id:
-                raise MigrationError("Recovery draft ID does not match the DOI")
-            contents = api.call("GET", f"/api/dataverses/{api.collection}/contents", headers=headers)
-            draft_id = args.recover_draft_id
-            if not any(item["type"] == "dataset" and item["id"] == draft_id
-                       for item in contents["data"]):
-                raise MigrationError("Recovery draft is outside the target collection")
-            checked_draft(api, dataset, draft_id)
-        else:
-            if existing is not None:
-                raise MigrationError("DOI already exists without a confirmed migration draft ID")
-            if saved and not args.retry_unconfirmed:
-                raise MigrationError("Prior draft import is unconfirmed; inspect server activity")
-            api.validate(dataset["payload"], headers)
-            with database:
-                database.execute("INSERT OR IGNORE INTO drafts VALUES (?, ?, ?, NULL, ?)",
-                                 (*key, fingerprint))
-            draft_id = api.import_draft(dataset, headers)
-        with database:
-            database.execute("UPDATE drafts SET id=? WHERE origin=? AND collection=? AND doi=?",
-                             (draft_id, *key))
+    expected_fingerprint = file_fingerprint(dataset)
+    if saved_files is not None and saved_files != expected_fingerprint:
+        raise MigrationError("File inventory differs from the checkpointed transfer")
     checked_draft(api, dataset, draft_id)
     actual = api.files(draft_id)
     if actual.keys() - expected.keys():
@@ -416,6 +466,10 @@ def load_dataset(api: Dataverse, dataset: Json, args: argparse.Namespace,
     for path, entry in actual.items():
         if compare(expected[path], entry, dataset["restrict_files"]) != "matched":
             raise MigrationError("Draft contains a conflicting file")
+    if saved_files is None:
+        with database:
+            database.execute("UPDATE drafts SET file_fingerprint=? "
+                             "WHERE origin=? AND collection=? AND doi=?", (expected_fingerprint, *key))
     pending = {name for (name,) in database.execute(
         "SELECT path FROM files WHERE origin=? AND collection=? AND doi=? AND status='pending'", key
     )}
@@ -477,23 +531,26 @@ def run_batch(args: argparse.Namespace) -> int:
         raise MigrationError("Dataverse URL must be an HTTPS origin")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.collection):
         raise MigrationError("Invalid collection alias")
-    token = os.environ.get("DATAVERSE_TOKEN")
+    creating = args.action == "create-drafts"
+    loading = args.action == "load-files"
+    token_name = "DATAVERSE_IMPORT_TOKEN" if creating else "DATAVERSE_TOKEN"
+    token = os.environ.get(token_name)
     if not token:
-        raise MigrationError("DATAVERSE_TOKEN is required")
+        raise MigrationError(f"{token_name} is required")
     if args.report.exists():
         raise MigrationError("Report already exists")
-    if args.timeout <= 0 or args.max_upload_bytes <= 0 or (args.action == "load" and args.max_files <= 0):
+    if args.timeout <= 0 or (not creating and args.max_upload_bytes <= 0) or (loading and args.max_files <= 0):
         raise MigrationError("Transfer limits must be positive")
     manifest = read_json(args.manifest)
-    if manifest.get("version") != 1:
+    if manifest.get("version") not in (1, 2):
         raise MigrationError("Unsupported manifest version")
-    selected = set(args.portfolio)
-    if args.action == "load" and (args.retry_unconfirmed or args.recover_draft_id is not None):
+    selected = set(args.ldc)
+    if (creating or loading) and (args.retry_unconfirmed or getattr(args, "recover_draft_id", None) is not None):
         if len(selected) != 1:
-            raise MigrationError("Recovery options require exactly one selected Portfolio ID")
-    datasets = [item for item in manifest["datasets"] if item["portfolio_id"] in selected]
-    if Counter(item["portfolio_id"] for item in datasets) != Counter(selected):
-        raise MigrationError("Each selected Portfolio ID must identify exactly one manifest record")
+            raise MigrationError("Recovery options require exactly one selected LDC catalog number")
+    datasets = [item for item in manifest["datasets"] if item["ldc_id"] in selected]
+    if Counter(item["ldc_id"] for item in datasets) != Counter(selected):
+        raise MigrationError("Each selected LDC catalog number must identify exactly one manifest record")
     origin = args.url.rstrip("/")
     report = []
     # Keep one writer per state database. The lock covers API requests as well as checkpoint commits.
@@ -505,7 +562,7 @@ def run_batch(args: argparse.Namespace) -> int:
         except BlockingIOError:
             raise MigrationError("Another command is using this migration state") from None
         flags = os.O_RDWR | os.O_NOFOLLOW
-        if args.action == "load":
+        if creating:
             flags |= os.O_CREAT
         os.close(os.open(args.state, flags, 0o600))
         with closing(sqlite3.connect(args.state)) as database, httpx.Client(
@@ -515,6 +572,7 @@ def run_batch(args: argparse.Namespace) -> int:
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS drafts (
                   origin TEXT, collection TEXT, doi TEXT, id INTEGER, fingerprint TEXT,
+                  metadata_fingerprint TEXT, file_fingerprint TEXT,
                   PRIMARY KEY (origin, collection, doi)
                 );
                 CREATE TABLE IF NOT EXISTS files (
@@ -522,29 +580,49 @@ def run_batch(args: argparse.Namespace) -> int:
                   PRIMARY KEY (origin, collection, doi, path)
                 );
             """)
+            columns = {row[1] for row in database.execute("PRAGMA table_info(drafts)")}
+            if "metadata_fingerprint" not in columns:
+                database.execute("ALTER TABLE drafts ADD COLUMN metadata_fingerprint TEXT")
+            if "file_fingerprint" not in columns:
+                database.execute("ALTER TABLE drafts ADD COLUMN file_fingerprint TEXT")
             api = Dataverse(client, args.collection)
             for dataset in datasets:
                 key = (origin, args.collection, dataset["doi"])
-                result = {"portfolio_id": dataset["portfolio_id"], "doi": dataset["doi"],
-                          "blockers": dataset["blockers"],
+                # Older manifests combined blockers; keep those records blocked until regenerated.
+                draft_blockers = dataset.get("draft_blockers", dataset.get("blockers", []))
+                file_blockers = dataset.get("file_blockers", [])
+                result = {"ldc_id": dataset["ldc_id"], "doi": dataset["doi"],
+                          "draft_blockers": draft_blockers, "file_blockers": file_blockers,
                           "source_path": dataset.get("source_path"),
                           "manual_transfer": dataset.get("manual_transfer", False)}
                 report.append(result)
-                if dataset["blockers"]:
+                if draft_blockers:
                     continue
                 try:
-                    if args.action == "load":
+                    if creating:
+                        result["draft_id"] = create_draft(api, dataset, args, database, key)
+                        continue
+                    saved = draft_checkpoint(database, key, dataset)
+                    if saved is None or saved[0] is None:
+                        raise MigrationError("Create and checkpoint the draft before loading or reconciling files")
+                    draft_id, saved_files = saved
+                    result["draft_id"] = draft_id
+                    if loading and not file_blockers:
                         try:
-                            load_dataset(api, dataset, args, database, key)
+                            load_files(api, dataset, args, database, key, draft_id, saved_files)
                         except MigrationError as error:
                             result["error"] = str(error)
-                    saved = database.execute(
-                        "SELECT id FROM drafts WHERE origin=? AND collection=? AND doi=?", key
-                    ).fetchone()
-                    if saved and saved[0] is not None:
-                        result.update(reconcile(api, dataset, saved[0], args))
-                    elif "error" not in result:
-                        raise MigrationError("No migration checkpoint for this DOI")
+                    if not file_blockers:
+                        if saved_files is not None and saved_files != file_fingerprint(dataset):
+                            raise MigrationError("File inventory differs from the checkpointed transfer")
+                        result.update(reconcile(api, dataset, draft_id, args))
+                    else:
+                        checked_draft(api, dataset, draft_id)
+                        if args.action == "reconcile":
+                            result["files"] = [
+                                {"path": path, "status": "manual-review", "remote": entry}
+                                for path, entry in api.files(draft_id).items()
+                            ]
                 except MigrationError as error:
                     result.setdefault("error", str(error))
                 except OSError as error:
@@ -552,7 +630,8 @@ def run_batch(args: argparse.Namespace) -> int:
                 except (KeyError, TypeError, ValueError):
                     result["error"] = "Unexpected API response or invalid migration input"
     write_json(args.report, {"origin": origin, "collection": args.collection, "datasets": report})
-    return int(any(item["blockers"] or item.get("error") or
+    return int(any(item["draft_blockers"] or item.get("error") or
+                   (not creating and item["file_blockers"]) or
                    any(entry["status"] != "matched" for entry in item.get("files", []))
                    for item in report))
 
@@ -566,19 +645,22 @@ def main() -> int:
         planning.add_argument(f"--{name}", type=Path, required=True)
     planning.add_argument("--overrides", type=Path)
     planning.add_argument("--source-root", type=Path, default=DA_ROOT)
-    for action in ("load", "reconcile"):
+    for action in ("create-drafts", "load-files", "reconcile"):
         command = commands.add_parser(action)
         for name in ("manifest", "state", "report"):
             command.add_argument(f"--{name}", type=Path, required=True)
         command.add_argument("--url", required=True)
         command.add_argument("--collection", required=True)
-        command.add_argument("--portfolio", action="append", required=True)
-        command.add_argument("--max-upload-bytes", type=int, required=True)
+        command.add_argument("--ldc", action="append", required=True)
+        if action != "create-drafts":
+            command.add_argument("--max-upload-bytes", type=int, required=True)
         command.add_argument("--timeout", type=float, default=300, help="HTTP inactivity timeout in seconds")
-        if action == "load":
+        if action == "create-drafts":
             recovery = command.add_mutually_exclusive_group()
             recovery.add_argument("--retry-unconfirmed", action="store_true")
             recovery.add_argument("--recover-draft-id", type=int)
+        if action == "load-files":
+            command.add_argument("--retry-unconfirmed", action="store_true")
             command.add_argument("--max-files", type=int, required=True)
             command.add_argument("--source-root", type=Path, default=DA_ROOT)
             command.add_argument("--scratch", type=Path, required=True)

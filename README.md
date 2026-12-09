@@ -19,7 +19,7 @@ mkdir -p work/scratch
 ```
 
 Keep the frozen metadata JSON outside version control. It is keyed by LDC
-catalog number and supplies each Portfolio ID and `digital_assets_link`.
+catalog number and supplies each record’s `digital_assets_link`.
 The CLI translates `http://digitalassets.lib.berkeley.edu/` to `/srv/da/`
 and inventories directory targets. Use `--source-root` if that filesystem
 is mounted elsewhere. URLs that identify individual files are flagged
@@ -36,7 +36,7 @@ DataCite's source publication year maps to the citation block's
 
 ```json
 {
-  "123456789012345678": {
+  "LDC2024T01": {
     "restrictFiles": true,
     "termsOfUse": "Example reviewed terms",
     "termsOfAccess": "Example reviewed access terms",
@@ -61,7 +61,7 @@ The manifest carries the scraped license and DataCite rights for review.
 Use the `doi` override only for an independently verified correction. An
 existing DOI on the target requires a matching migration checkpoint.
 
-## Prepare and load
+## Prepare the manifest
 
 ```sh
 uv run --locked python migrate.py prepare \
@@ -69,40 +69,66 @@ uv run --locked python migrate.py prepare \
   --overrides work/overrides.json --manifest work/manifest.json
 ```
 
-Review `blockers` in the manifest. Any affected record is skipped at load time.
-Use a new output filename if regenerating the manifest. Freeze the manifest
-after a draft or an attempted import has been checkpointed for that record.
-Keep the source bytes stable from preparation through transfer.
+Review `draft_blockers` for metadata and identifier issues. Review
+`file_blockers` for access decisions and source-file issues. A manual-transfer
+URL or an unavailable source directory can still have a draft created.
+Generate a new manifest when the file inventory becomes available.
 
-Set `DATAVERSE_TOKEN` through your approved credential mechanism. It needs
-permission to view and edit drafts in the target collection. Initial DOI imports
-and recovery of an unconfirmed import also require
-`DATAVERSE_IMPORT_TOKEN` with Dataverse superuser permissions. Use a staging
-origin and staging-safe DOI configuration for the pilot.
+## Create drafts
+
+Set `DATAVERSE_IMPORT_TOKEN` through your approved credential mechanism.
+This account requires Dataverse superuser permissions to import existing DOIs.
+Use a staging origin and staging-safe DOI configuration for the pilot.
 
 ```sh
-uv run --locked python migrate.py load \
+uv run --locked python migrate.py create-drafts \
+  --url "$DATAVERSE_ORIGIN" --collection "$DATAVERSE_COLLECTION" \
+  --manifest work/manifest.json --state work/staging.sqlite \
+  --ldc LDC2024T01 --report work/staging-drafts-01.json
+```
+
+Repeat `--ldc` to select multiple records. The report provides draft IDs
+for manual review, including drafts whose files need manual handling. The
+state database binds each draft to its DOI and input metadata.
+
+If an import response is lost, verify the draft in Dataverse before using
+`create-drafts --recover-draft-id` with its numeric ID. Recovery checks the
+DOI, collection, and unpublished state. If you confirm the earlier import
+finished without creating a draft, use `create-drafts --retry-unconfirmed`.
+Both options apply to a single selected record.
+
+## Load files
+
+Set `DATAVERSE_TOKEN` for an account with permission to view and edit drafts
+in the target collection. Reuse the state database from draft creation.
+A refreshed file inventory is accepted before loading starts if the draft
+metadata is the same. After loading starts, keep that inventory and its source
+bytes stable for retries and reconciliation.
+
+```sh
+uv run --locked python migrate.py load-files \
   --url "$DATAVERSE_ORIGIN" --collection "$DATAVERSE_COLLECTION" \
   --manifest work/manifest.json --state work/staging.sqlite \
   --scratch work/scratch \
   --max-upload-bytes "$HTTP_FILE_CAP" --max-files "$DATASET_FILE_CAP" \
-  --portfolio 123456789012345678 --report work/staging-load-01.json
+  --ldc LDC2024T01 --report work/staging-load-01.json
 ```
 
-Repeat `--portfolio` to select multiple records. The byte limit is the tested
-HTTP upload envelope, with an allowance for the outer ZIP on original ZIPs.
-The file-count limit is the effective dataset cap. Establish both on staging.
-Outer ZIP creation uses bounded memory and needs scratch space approximately
-equal to the largest original ZIP handled over HTTP. `--timeout` sets the HTTP
-inactivity timeout in seconds (default 300).
+The byte limit is the tested HTTP upload envelope, with an allowance for
+the outer ZIP on original ZIPs. The file-count limit is the effective dataset
+cap. Establish both on staging. Outer ZIP creation uses bounded memory and
+needs scratch space approximately equal to the largest original ZIP handled
+over HTTP. `--timeout` sets the HTTP inactivity timeout in seconds (default 300).
 
-If the process stops, rerun with the same manifest and state and a new report
-path. The CLI looks up the current draft and skips matching registered files.
+If an upload is interrupted, rerun with the same manifest and state and a new
+report path. The CLI checks the draft and skips matching registered files.
 If an earlier upload is unconfirmed and still absent, check that the server
-has finished handling it before using `--retry-unconfirmed`. For a lost
-import response, verify the draft in Dataverse before using
-`--recover-draft-id` with its numeric ID. Recovery checks the DOI, collection,
-and unpublished draft state. Both options apply to a single selected record.
+has finished handling it before using `load-files --retry-unconfirmed` for
+that record. To resume an existing checkpoint from the combined `load`
+command, start with its original manifest and use `load-files`. The CLI
+updates the checkpoint on first use. Use the original manifest once to
+resume a checkpoint that previously included the Portfolio ID in its
+metadata fingerprint. Subsequent runs can use the regenerated manifest.
 
 ## Reconcile and hand off
 
@@ -110,17 +136,18 @@ and unpublished draft state. Both options apply to a single selected record.
 uv run --locked python migrate.py reconcile \
   --url "$DATAVERSE_ORIGIN" --collection "$DATAVERSE_COLLECTION" \
   --manifest work/manifest.json --state work/staging.sqlite \
-  --max-upload-bytes "$HTTP_FILE_CAP" --portfolio 123456789012345678 \
+  --max-upload-bytes "$HTTP_FILE_CAP" --ldc LDC2024T01 \
   --report work/staging-reconciliation-01.json
 ```
 
 Reconciliation compares relative paths, reported file sizes, and access
 flags. An exit status of 1 means
 at least one selected record has a blocker, error, or file that requires
-attention. Reconciliation leaves review decisions with the reviewer.
+attention. For records with file blockers, the report lists any registered files for
+manual review.
 
-Give the administrator the manifest and the `administrator-transfer-required`
-entries for oversized files. The administrator verifies the copied bytes before
+Give the administrator the draft ID and source details for manual-transfer
+URLs and oversized files marked `administrator-transfer-required`. The administrator verifies the copied bytes before
 registering files through the file-backed out-of-band workflow. Rerun
 reconciliation with the same checkpoint after registration. A dataset that
 exceeds the configured file-count cap needs a separate decision about the cap
