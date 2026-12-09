@@ -18,14 +18,12 @@ uv run --locked python -m pytest
 mkdir -p work/scratch
 ```
 
-Keep the frozen XLSX and JSON snapshots outside version control. The XLSX tab
-`Copy of Original Sheet1` supplies the Portfolio ID, MMS ID, catalog number, and
-prior-load flag. It also supplies the `Portfolio Static URL (override)` used
-to locate source files. The CLI translates
-`http://digitalassets.lib.berkeley.edu/` to `/srv/da/` and inventories directory
-targets. Use `--source-root` if that filesystem is mounted at a different path.
-Static URLs that identify individual files are flagged for manual transfer
-with the relative source path. The metadata JSON is keyed by LDC catalog number.
+Keep the frozen metadata JSON outside version control. It is keyed by LDC
+catalog number and supplies each Portfolio ID and `digital_assets_link`.
+The CLI translates `http://digitalassets.lib.berkeley.edu/` to `/srv/da/`
+and inventories directory targets. Use `--source-root` if that filesystem
+is mounted elsewhere. URLs that identify individual files are flagged
+for manual transfer with the relative source path.
 
 Supply reviewed record overrides in a separate JSON. Each loadable record
 requires a boolean `restrictFiles` and either a Dataverse license name or
@@ -60,15 +58,14 @@ DataCite's source publication year maps to the citation block's
 ```
 
 The manifest carries the scraped license and DataCite rights for review.
-Use the `doi` override only for an independently verified correction, and
-`includeExistingFlag: true` only after resolving a prior-load flag. Any
-existing DOI on the target still requires a matching migration checkpoint.
+Use the `doi` override only for an independently verified correction. An
+existing DOI on the target requires a matching migration checkpoint.
 
 ## Prepare and load
 
 ```sh
 uv run --locked python migrate.py prepare \
-  --inventory work/inventory.xlsx --metadata work/metadata.json \
+  --metadata work/metadata.json \
   --overrides work/overrides.json --manifest work/manifest.json
 ```
 

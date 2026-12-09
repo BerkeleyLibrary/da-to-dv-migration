@@ -9,7 +9,6 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
-from openpyxl import Workbook
 
 import migrate
 
@@ -24,16 +23,9 @@ def write_json(path, data):
 
 
 def manifest(tmp_path, *, data_doi=DOI, source_url="http://digitalassets.lib.berkeley.edu/source"):
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = migrate.SHEET
-    sheet.append(["Portfolio Id", "MMS Id", "LDC Catalog number", "Added to Dataverse", migrate.STATIC_URL])
-    sheet.append([PORTFOLIO, "987", "LDC1", None, source_url])
-    sheet.append([])
-    inventory = tmp_path / "inventory.xlsx"
-    workbook.save(inventory)
     metadata = write_json(tmp_path / "records.json", {"LDC1": {
         "ldc_id": "LDC1", "portfolio_id": int(PORTFOLIO), "mmsid": 987,
+        "digital_assets_link": source_url,
         "scraped_metadata": {"doi": f"https://doi.org/{DOI.upper()}"},
         "doi_metadata": {
             "doi": data_doi, "titles": [{"title": "Example"}],
@@ -48,7 +40,7 @@ def manifest(tmp_path, *, data_doi=DOI, source_url="http://digitalassets.lib.ber
                     ]}}},
     })
     path = tmp_path / "manifest.json"
-    assert migrate.prepare(Namespace(inventory=inventory, metadata=metadata,
+    assert migrate.prepare(Namespace(metadata=metadata,
                                      overrides=overrides, source_root=tmp_path, manifest=path)) == 0
     return path
 
@@ -60,7 +52,7 @@ def source(tmp_path):
     return directory
 
 
-def test_prepare_matches_exact_portfolio_and_applies_override(tmp_path):
+def test_prepare_preserves_portfolio_and_applies_override(tmp_path):
     source(tmp_path)
     [item] = migrate.read_json(manifest(tmp_path))["datasets"]
     assert item["blockers"] == []
@@ -82,7 +74,7 @@ def test_prepare_blocks_unsafe_or_missing_sources(tmp_path, directory):
     assert item["files"] == []
 
 
-@pytest.mark.parametrize("path", ["standalone.tgz", "extensionless"])
+@pytest.mark.parametrize("path", ["standalone.tgz", "landing.html", "extensionless"])
 def test_prepare_flags_file_urls_for_manual_transfer(tmp_path, path):
     if path == "extensionless":
         (tmp_path / path).write_bytes(b"standalone")
@@ -92,7 +84,7 @@ def test_prepare_flags_file_urls_for_manual_transfer(tmp_path, path):
     assert item["source_path"] == path
     assert item["directory"] is None
     assert item["files"] == []
-    assert "Static URL points to a file; manual transfer required" in item["blockers"]
+    assert "DA URL points to a file; manual transfer required" in item["blockers"]
 
 
 def test_prepare_resolves_encoded_directory_url(tmp_path):

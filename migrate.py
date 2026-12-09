@@ -19,11 +19,8 @@ from urllib.parse import unquote, urlsplit
 from zipfile import ZIP_STORED, ZipFile
 
 import httpx
-from openpyxl import load_workbook
 
 CHUNK = 1024 * 1024
-SHEET = "Copy of Original Sheet1"
-STATIC_URL = "Portfolio Static URL (override)"
 DA_HOST = "digitalassets.lib.berkeley.edu"
 DA_ROOT = Path("/srv/da")
 CHECKSUMS = {"MD5": "md5", "SHA-1": "sha1", "SHA-256": "sha256", "SHA-512": "sha512"}
@@ -98,28 +95,8 @@ def dataset_json(record: Json, override: Json) -> Json:
     return {"datasetVersion": {"metadataBlocks": blocks, **terms}}
 
 
-def inventory(path: Path) -> dict[str, list[Json]]:
-    """Index inventory rows by their textual Portfolio IDs."""
-    workbook = load_workbook(path, read_only=True, data_only=True)
-    try:
-        sheet = workbook[SHEET]
-        headers = next(sheet.values, ())
-        columns = {name: headers.index(name) for name in
-                   ("Portfolio Id", "MMS Id", "LDC Catalog number", "Added to Dataverse", STATIC_URL)}
-        indexed: dict[str, list[Json]] = {}
-        for row in sheet.iter_rows(min_row=2, max_col=max(columns.values()) + 1, values_only=True):
-            portfolio = row[columns["Portfolio Id"]]
-            if portfolio is not None:
-                indexed.setdefault(str(portfolio).strip(), []).append(
-                    {name: row[index] for name, index in columns.items()}
-                )
-        return indexed
-    finally:
-        workbook.close()
-
-
 def relative_path(value: str) -> Path:
-    """Validate a POSIX relative path from the manifest or workbook URL."""
+    """Validate a POSIX relative path from the manifest or DA URL."""
     if not value or any(part in {"", ".", ".."} for part in value.split("/")):
         raise MigrationError("Invalid relative path")
     if "\\" in value or any(ord(char) < 32 for char in value):
@@ -142,24 +119,24 @@ def source_directory(root: Path, parts: tuple[str, ...]) -> Iterator[int]:
         os.close(fd)
 
 
-def static_source(root: Path, value: Any) -> tuple[Path, bool]:
-    """Resolve a DA Static URL and classify file targets for manual transfer."""
+def da_source(root: Path, value: Any) -> tuple[Path, bool]:
+    """Resolve a DA DA URL and classify file targets for manual transfer."""
     url = urlsplit(str(value or "").strip())
     if url.scheme != "http" or url.netloc != DA_HOST or url.query or url.fragment:
-        raise MigrationError("Invalid Digital Assets Static URL")
+        raise MigrationError("Invalid Digital Assets URL")
     if not url.path.startswith("/") or re.search(r"%(?:2f|5c)", url.path, re.IGNORECASE):
-        raise MigrationError("Invalid Digital Assets Static URL path")
+        raise MigrationError("Invalid Digital Assets URL path")
     path = relative_path(unquote(url.path[1:].removesuffix("/"), errors="strict"))
     try:
         with source_directory(root, path.parts[:-1]) as parent:
             mode = os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode
     except FileNotFoundError:
-        # The workbook's file URLs have an extension even when the DA volume is unavailable.
+        # The supplied file URLs have an extension even when the DA volume is unavailable.
         return path, bool(path.suffix and not url.path.endswith("/"))
     if stat.S_ISREG(mode):
         return path, True
     if not stat.S_ISDIR(mode):
-        raise MigrationError("Static URL target is not a regular file or directory")
+        raise MigrationError("DA URL target is not a regular file or directory")
     return path, False
 
 
@@ -206,8 +183,7 @@ def source_entries(root: Path, directory: Path) -> Iterator[Json]:
 
 
 def prepare(args: argparse.Namespace) -> int:
-    """Join the supplied snapshots and produce a manifest with per-record blockers."""
-    rows = inventory(args.inventory)
+    """Prepare a manifest from the metadata JSON and source filesystem."""
     records = read_json(args.metadata)
     overrides = read_json(args.overrides) if args.overrides else {}
     root = args.source_root.resolve()
@@ -221,22 +197,13 @@ def prepare(args: argparse.Namespace) -> int:
         override = overrides.get(portfolio, {})
         identifier = identifiers[ldc_id]
         citation = record["doi_metadata"] or {}
-        matches = rows.get(portfolio, [])
         problems = []
         if not re.fullmatch(r"10\.\d{4,}/[^\s]+", identifier) or counts[identifier] != 1:
             problems.append("Missing, invalid or duplicate DOI")
         if citation and doi(citation.get("doi")) != identifier and "doi" not in override:
             problems.append("DataCite DOI differs from scraped DOI")
-        if len(matches) != 1 or portfolios[portfolio] != 1:
-            problems.append("Portfolio ID does not identify one record in each input")
-        else:
-            row = matches[0]
-            if str(row["MMS Id"]).strip() != str(record["mmsid"]):
-                problems.append("Workbook MMS ID differs")
-            if str(row["LDC Catalog number"]).strip().casefold() != ldc_id.casefold():
-                problems.append("Workbook LDC catalog number differs")
-            if row["Added to Dataverse"] and override.get("includeExistingFlag") is not True:
-                problems.append("Workbook flags a prior Dataverse load")
+        if portfolios[portfolio] != 1:
+            problems.append("Duplicate Portfolio ID in metadata JSON")
         restricted = override.get("restrictFiles")
         if not isinstance(restricted, bool):
             problems.append("Set restrictFiles to true or false after reviewing access terms")
@@ -252,22 +219,21 @@ def prepare(args: argparse.Namespace) -> int:
         directory = None
         source_path = None
         manual_transfer = False
-        if len(matches) == 1:
-            try:
-                path, manual_transfer = static_source(root, matches[0][STATIC_URL])
-                source_path = path.as_posix()
-                if manual_transfer:
-                    problems.append("Static URL points to a file; manual transfer required")
-                else:
-                    directory = source_path
-                    files = list(source_entries(root, path))
-                    if not files:
-                        problems.append("Source directory contains no files")
-            except (MigrationError, UnicodeError, ValueError) as error:
-                problems.append(str(error) if isinstance(error, MigrationError)
-                                else "Invalid Digital Assets Static URL")
-            except OSError as error:
-                problems.append(f"Unable to inventory source directory (errno {error.errno})")
+        try:
+            path, manual_transfer = da_source(root, record.get("digital_assets_link"))
+            source_path = path.as_posix()
+            if manual_transfer:
+                problems.append("DA URL points to a file; manual transfer required")
+            else:
+                directory = source_path
+                files = list(source_entries(root, path))
+                if not files:
+                    problems.append("Source directory contains no files")
+        except (MigrationError, UnicodeError, ValueError) as error:
+            problems.append(str(error) if isinstance(error, MigrationError)
+                            else "Invalid Digital Assets URL")
+        except OSError as error:
+            problems.append(f"Unable to inventory source directory (errno {error.errno})")
         datasets.append({"portfolio_id": portfolio, "ldc_id": ldc_id, "doi": identifier,
                          "directory": directory, "source_path": source_path,
                          "manual_transfer": manual_transfer, "files": files, "blockers": problems,
@@ -621,7 +587,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     planning = commands.add_parser("prepare")
-    for name in ("inventory", "metadata", "manifest"):
+    for name in ("metadata", "manifest"):
         planning.add_argument(f"--{name}", type=Path, required=True)
     planning.add_argument("--overrides", type=Path)
     planning.add_argument("--source-root", type=Path, default=DA_ROOT)
@@ -650,7 +616,7 @@ def main() -> int:
     except (OSError, sqlite3.Error) as error:
         print(f"Local operation failed ({type(error).__name__})", file=sys.stderr)
     except (KeyError, TypeError, ValueError):
-        print("Invalid migration input or workbook schema", file=sys.stderr)
+        print("Invalid migration input", file=sys.stderr)
     return 1
 
 
