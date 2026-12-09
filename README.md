@@ -111,12 +111,11 @@ uv run --locked python migrate.py reconcile \
   --url "$DATAVERSE_ORIGIN" --collection "$DATAVERSE_COLLECTION" \
   --manifest work/manifest.json --state work/staging.sqlite \
   --max-upload-bytes "$HTTP_FILE_CAP" --portfolio 123456789012345678 \
-  --verify-downloads --report work/staging-reconciliation-01.json
+  --report work/staging-reconciliation-01.json
 ```
 
-Use `--verify-downloads` during staging to stream original files back and check
-their SHA-256 hashes. Without that option, reconciliation uses Dataverse's
-reported byte sizes and supported checksum values. An exit status of 1 means
+Reconciliation compares relative paths, reported file sizes, and access
+flags. An exit status of 1 means
 at least one selected record has a blocker, error, or file that requires
 attention. Reconciliation leaves review decisions with the reviewer.
 

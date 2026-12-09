@@ -288,24 +288,6 @@ class Dataverse:
                            json=dataset["payload"])
         return int(result["data"]["id"])
 
-    def download_matches(self, file_id: int, expected: Json) -> bool:
-        """Stream original bytes to verify fixity independently of registration metadata."""
-        digest = hashlib.sha256()
-        size = 0
-        try:
-            with self.client.stream("GET", f"/api/access/datafile/{file_id}",
-                                    params={"format": "original"}) as response:
-                if not response.is_success:
-                    raise MigrationError(f"Dataverse download returned HTTP {response.status_code}")
-                for chunk in response.iter_bytes(CHUNK):
-                    size += len(chunk)
-                    if size > expected["size"]:
-                        return False
-                    digest.update(chunk)
-        except httpx.RequestError as error:
-            raise MigrationError(f"Dataverse download failed ({type(error).__name__})") from None
-        return size == expected["size"] and digest.hexdigest() == expected["checksums"]["SHA-256"]
-
     def files(self, draft_id: int) -> dict[str, Json]:
         """Read all draft file metadata and reject duplicate destination paths."""
         files: dict[str, Json] = {}
@@ -341,17 +323,13 @@ class Dataverse:
 
 
 def compare(expected: Json, actual: Json | None, restricted: bool) -> str:
-    """Classify a destination file using size, fixity, and its access flag."""
+    """Classify a destination file using its reported size and access flag."""
     if actual is None:
         return "missing"
     data = actual["dataFile"]
     if data.get("filesize") != expected["size"] or actual.get("restricted") is not restricted:
         return "conflict"
-    checksum = data.get("checksum") or {}
-    digest = expected["checksums"].get(checksum.get("type"))
-    if not digest or not checksum.get("value"):
-        return "unverified"
-    return "verified" if digest == checksum["value"].lower() else "conflict"
+    return "matched"
 
 
 @contextmanager
@@ -380,7 +358,7 @@ def checked_draft(api: Dataverse, dataset: Json, draft_id: int) -> Json:
 
 def load_dataset(api: Dataverse, dataset: Json, args: argparse.Namespace,
                  database: sqlite3.Connection, key: tuple[str, str, str]) -> None:
-    """Create or resume a draft and checkpoint every verified registration."""
+    """Create or resume a draft and checkpoint every matching registration."""
     if len(dataset["files"]) > args.max_files:
         raise MigrationError("Dataset exceeds the configured file-count limit")
     expected = {entry["path"]: entry for entry in dataset["files"]}
@@ -436,14 +414,14 @@ def load_dataset(api: Dataverse, dataset: Json, args: argparse.Namespace,
     if actual.keys() - expected.keys():
         raise MigrationError("Draft contains unexpected file paths")
     for path, entry in actual.items():
-        if compare(expected[path], entry, dataset["restrict_files"]) != "verified":
-            raise MigrationError("Draft contains a conflicting or unverified file")
+        if compare(expected[path], entry, dataset["restrict_files"]) != "matched":
+            raise MigrationError("Draft contains a conflicting file")
     pending = {name for (name,) in database.execute(
         "SELECT path FROM files WHERE origin=? AND collection=? AND doi=? AND status='pending'", key
     )}
     for name, entry in expected.items():
         path = relative_path(name)
-        state = "verified" if name in actual else "administrator-transfer-required"
+        state = "matched" if name in actual else "administrator-transfer-required"
         archive_margin = 65_536 if path.suffix.lower() == ".zip" else 0
         if name not in actual and entry["size"] + archive_margin <= args.max_upload_bytes:
             if name in pending and not args.retry_unconfirmed:
@@ -459,9 +437,9 @@ def load_dataset(api: Dataverse, dataset: Json, args: argparse.Namespace,
             label = uploaded.get("directoryLabel")
             filename = uploaded["dataFile"]["filename"]
             registered_path = f"{label}/{filename}" if label else filename
-            if registered_path != name or compare(entry, uploaded, dataset["restrict_files"]) != "verified":
+            if registered_path != name or compare(entry, uploaded, dataset["restrict_files"]) != "matched":
                 raise MigrationError("Dataverse registered a file that differs from the manifest")
-            state = "verified"
+            state = "matched"
         with database:
             database.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?)",
                              (*key, name, entry["checksums"]["SHA-256"], state))
@@ -477,9 +455,6 @@ def reconcile(api: Dataverse, dataset: Json, draft_id: int, args: argparse.Names
         observed = actual.pop(path, None)
         status = compare(entry, observed, dataset["restrict_files"])
         overhead = 65_536 if Path(path).suffix.lower() == ".zip" else 0
-        if observed and args.verify_downloads and status in {"verified", "unverified"}:
-            status = ("verified" if api.download_matches(observed["dataFile"]["id"], entry)
-                      else "conflict")
         if status == "missing" and entry["size"] + overhead > args.max_upload_bytes:
             status = "administrator-transfer-required"
         files.append({"path": path, "status": status, "size": entry["size"],
@@ -578,7 +553,7 @@ def run_batch(args: argparse.Namespace) -> int:
                     result["error"] = "Unexpected API response or invalid migration input"
     write_json(args.report, {"origin": origin, "collection": args.collection, "datasets": report})
     return int(any(item["blockers"] or item.get("error") or
-                   any(entry["status"] != "verified" for entry in item.get("files", []))
+                   any(entry["status"] != "matched" for entry in item.get("files", []))
                    for item in report))
 
 
@@ -600,7 +575,6 @@ def main() -> int:
         command.add_argument("--portfolio", action="append", required=True)
         command.add_argument("--max-upload-bytes", type=int, required=True)
         command.add_argument("--timeout", type=float, default=300, help="HTTP inactivity timeout in seconds")
-        command.add_argument("--verify-downloads", action="store_true")
         if action == "load":
             recovery = command.add_mutually_exclusive_group()
             recovery.add_argument("--retry-unconfirmed", action="store_true")

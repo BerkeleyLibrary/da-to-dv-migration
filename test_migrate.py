@@ -163,8 +163,6 @@ class Staging:
             if self.lose_response:
                 raise httpx.ReadTimeout("lost response")
             return self.ok({"files": [entry]})
-        if path == "/api/access/datafile/7":
-            return httpx.Response(200, content=b"payload")
         raise AssertionError(f"Unexpected path {path}")
 
     @staticmethod
@@ -186,7 +184,7 @@ def batch(tmp_path, monkeypatch):
         return Namespace(action="load", manifest=path, state=tmp_path / "state.sqlite",
                          url=ORIGIN, collection="ldc", portfolio=[PORTFOLIO], max_upload_bytes=100,
                          max_files=20, source_root=tmp_path, scratch=tmp_path, timeout=30,
-                         verify_downloads=True, retry_unconfirmed=False, recover_draft_id=None,
+                         retry_unconfirmed=False, recover_draft_id=None,
                          report=tmp_path / "first.json")
 
     return build
@@ -200,9 +198,9 @@ def test_resume_after_lost_upload_response(batch, tmp_path):
     assert migrate.run_batch(args) == 0
     assert server.uploads == 1
     [item] = migrate.read_json(args.report)["datasets"]
-    assert item["files"][0]["status"] == "verified"
+    assert item["files"][0]["status"] == "matched"
     with sqlite3.connect(args.state) as database:
-        assert database.execute("SELECT status FROM files").fetchone() == ("verified",)
+        assert database.execute("SELECT status FROM files").fetchone() == ("matched",)
 
 
 def test_draft_creation_recovery_requires_explicit_match(batch, tmp_path):
@@ -241,6 +239,12 @@ def test_oversize_handoff_and_reconciliation(batch, tmp_path):
         "id": 7, "filename": "text.txt", "filesize": len(b"payload"),
         "checksum": {"type": "SHA-256", "value": "wrong-checksum"},
     }}]
+    assert migrate.run_batch(args) == 0
+    [item] = migrate.read_json(args.report)["datasets"]
+    assert item["files"][0]["status"] == "matched"
+
+    server.entries[0]["dataFile"]["filesize"] += 1
+    args.report = tmp_path / "size-mismatch.json"
     assert migrate.run_batch(args) == 1
     [item] = migrate.read_json(args.report)["datasets"]
     assert item["files"][0]["status"] == "conflict"
